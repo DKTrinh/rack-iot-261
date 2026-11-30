@@ -1,0 +1,11 @@
+﻿.pio/
+.vscode/
+__pycache__/
+*.pyc
+.env
+secrets.h
+**/.pio/
+**/.vscode/
+**/compile_commands.json
+**/secrets.h
+backups/
