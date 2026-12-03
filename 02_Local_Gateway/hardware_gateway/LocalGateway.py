@@ -443,9 +443,13 @@ class LocalHardwareGateway:
         self.device_name = device_name
         self.use_gateway_api = use_gateway_api
 
-        # 5. Real-time microclimate telemetry snapshot
+        # 5. Real-time microclimate telemetry snapshot & dynamic thresholds
         self.detector = IsolationDetector()
         self.telemetry_lock = threading.Lock()
+        self.temp_threshold: float = TEMP_ALARM_THRESHOLD_C
+        self.humidity_threshold: float = HUMIDITY_ALARM_THRESHOLD
+        self.active_threshold_target: str = "temp"
+
         gw_label = f"Wireless BLE ({ble_name})" if self.transport == "ble" else "Hardware (UART ESP32-S3)"
         self.latest_telemetry: Dict[str, Any] = {
             "temp": 0.0,
@@ -455,6 +459,8 @@ class LocalHardwareGateway:
             "dew_point": 0.0,
             "dew_spread": 0.0,
             "fan_speed": 0,
+            "temp_threshold": self.temp_threshold,
+            "humidity_threshold": self.humidity_threshold,
             "tinyml_risk": 0.0,
             "risk_label": "SAFE",
             "alert": 0,
@@ -492,6 +498,19 @@ class LocalHardwareGateway:
         self.web_monitor = EmbeddedWebMonitor(host="0.0.0.0", port=web_port)
         self.running = False
 
+    def _publish_thresholds_to_cloud(self):
+        with self.telemetry_lock:
+            t_th = self.temp_threshold
+            h_th = self.humidity_threshold
+            self.latest_telemetry["temp_threshold"] = t_th
+            self.latest_telemetry["humidity_threshold"] = h_th
+        payload = {"temp_threshold": t_th, "humidity_threshold": h_th}
+        try:
+            self.mqtt_client.publish(TELEMETRY_TOPIC, json.dumps(payload), qos=1)
+            self.mqtt_client.publish("v1/devices/me/attributes", json.dumps(payload), qos=1)
+        except Exception as e:
+            print(f"[CoreIOT Threshold Sync Error] {e}")
+
     # --- CoreIOT MQTT Callbacks ---
     def on_mqtt_connect(self, client, userdata, flags, rc):
         if rc == 0:
@@ -507,7 +526,9 @@ class LocalHardwareGateway:
             client.subscribe("v1/devices/me/attributes/response/+")
             client.publish(
                 "v1/devices/me/attributes/request/1",
-                json.dumps({"sharedKeys": "fw_title,fw_version,fw_checksum,fw_checksum_algorithm,fw_size,fw_tag"}),
+                json.dumps({
+                    "sharedKeys": "fw_title,fw_version,fw_checksum,fw_checksum_algorithm,fw_size,fw_tag,temp_threshold,humidity_threshold"
+                }),
             )
             client.publish(
                 TELEMETRY_TOPIC,
@@ -515,9 +536,14 @@ class LocalHardwareGateway:
                     "current_fw_title": self.current_fw_title,
                     "current_fw_version": self.current_fw_version,
                     "fw_state": "UPDATED",
+                    "temp_threshold": self.temp_threshold,
+                    "humidity_threshold": self.humidity_threshold,
                 }),
             )
-            print(f"[CoreIOT Cloud] Initialized OTA state listener (Current: {self.current_fw_title} {self.current_fw_version})")
+            print(
+                f"[CoreIOT Cloud] Initialized OTA & Threshold state "
+                f"(TempTh={self.temp_threshold}, HumiTh={self.humidity_threshold})"
+            )
         else:
             print(f"[CoreIOT Cloud] Connection failed with result code {rc}")
             with self.telemetry_lock:
@@ -538,17 +564,22 @@ class LocalHardwareGateway:
         dew_spread = float(payload.get("dew_spread", 6.0) or 6.0)
         alert_flag = int(payload.get("alert", 0) or 0)
         with self.telemetry_lock:
+            t_alarm = self.temp_threshold
+            t_clear = min(TEMP_CLEAR_THRESHOLD_C, t_alarm - 1.0)
+            h_alarm = self.humidity_threshold
+            h_clear = min(HUMIDITY_CLEAR_THRESHOLD, h_alarm - 5.0)
+
             previous = self.local_alarm_active
             if not self._hazard_alarm_active and (
-                temperature >= TEMP_ALARM_THRESHOLD_C
-                or humidity >= HUMIDITY_ALARM_THRESHOLD
+                temperature >= t_alarm
+                or humidity >= h_alarm
                 or dew_spread <= DEW_SPREAD_DANGER_C
                 or alert_flag == 1
             ):
                 self._hazard_alarm_active = True
             elif self._hazard_alarm_active and (
-                temperature <= TEMP_CLEAR_THRESHOLD_C
-                and humidity <= HUMIDITY_CLEAR_THRESHOLD
+                temperature <= t_clear
+                and humidity <= h_clear
                 and dew_spread >= DEW_SPREAD_CLEAR_C
                 and alert_flag == 0
             ):
@@ -560,24 +591,85 @@ class LocalHardwareGateway:
         if method in ("getFanSpeed", "getFan"):
             with self.telemetry_lock:
                 return int(self.latest_telemetry.get("fan_speed", 0))
+        if method in ("getTempThreshold", "getTemp"):
+            with self.telemetry_lock:
+                return float(self.temp_threshold)
+        if method in ("getHumidityThreshold", "getHumiThreshold", "getHumi"):
+            with self.telemetry_lock:
+                return float(self.humidity_threshold)
+        if method == "getState":
+            with self.telemetry_lock:
+                if self.active_threshold_target == "humidity":
+                    return float(self.humidity_threshold)
+                return float(self.temp_threshold)
+        return None
+
+    def _extract_number(self, params: Any) -> Optional[float]:
+        if isinstance(params, (int, float)) and not isinstance(params, bool):
+            return float(params)
+        if isinstance(params, dict):
+            for k in ("value", "temp_threshold", "humidity_threshold", "threshold", "delta", "step"):
+                if k in params and params[k] is not None:
+                    num = self._extract_number(params[k])
+                    if num is not None:
+                        return num
+            return None
+        if isinstance(params, str):
+            s = params.strip()
+            try:
+                return float(s)
+            except ValueError:
+                m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
+                if m:
+                    return float(m.group(0))
         return None
 
     def rpc_command(self, method: str, params) -> Dict[str, Any]:
         if method in ("setFanSpeed", "fan_speed", "manualSetFanSpeed", "fan"):
-            try:
-                if isinstance(params, dict):
-                    val = int(params.get("speed", params.get("fan_speed", params.get("value", 0))))
-                else:
-                    val = int(params)
-            except (TypeError, ValueError):
+            val_num = self._extract_number(params)
+            if val_num is None:
                 return {}
-            # -1 = auto mode, 0..100 = manual fan speed percentage
-            val = max(-1, min(100, val))
+            val = max(-1, min(100, int(val_num)))
             return {"fan_speed": val}
-        return {}
 
+        if method in ("setTempThreshold", "setTemp", "setState"):
+            num = self._extract_number(params)
+            if num is None:
+                return {}
+            with self.telemetry_lock:
+                if method == "setState" and self.active_threshold_target == "humidity":
+                    # Nếu widget gửi bước nhảy nhỏ (vd 0.5 hoặc -0.5) thì cộng dồn, nếu gửi ngưỡng tuyệt đối thì gán
+                    new_h = self.humidity_threshold + num if abs(num) <= 5.0 and num != self.humidity_threshold else num
+                    self.humidity_threshold = round(max(10.0, min(100.0, float(new_h))), 2)
+                else:
+                    self.active_threshold_target = "temp"
+                    new_t = self.temp_threshold + num if abs(num) <= 5.0 and num != self.temp_threshold else num
+                    self.temp_threshold = round(max(5.0, min(80.0, float(new_t))), 2)
+            self._publish_thresholds_to_cloud()
+            print(
+                f"[Threshold Updated] temp_threshold={self.temp_threshold}, "
+                f"humidity_threshold={self.humidity_threshold}"
+            )
+            return {"temp_threshold": self.temp_threshold}
+
+        if method in ("setHumidityThreshold", "setHumiThreshold", "setHumi"):
+            num = self._extract_number(params)
+            if num is None:
+                return {}
+            with self.telemetry_lock:
+                self.active_threshold_target = "humidity"
+                new_h = self.humidity_threshold + num if abs(num) <= 5.0 and num != self.humidity_threshold else num
+                self.humidity_threshold = round(max(10.0, min(100.0, float(new_h))), 2)
+            self._publish_thresholds_to_cloud()
+            print(
+                f"[Threshold Updated] temp_threshold={self.temp_threshold}, "
+                f"humidity_threshold={self.humidity_threshold}"
+            )
+            return {"humidity_threshold": self.humidity_threshold}
+
+        return {}
     def on_mqtt_message(self, client, userdata, msg):
-        """Process RPC control messages or OTA shared attributes from CoreIOT."""
+        """Process RPC control messages or OTA/Threshold shared attributes from CoreIOT."""
         try:
             if msg.topic == GATEWAY_RPC_TOPIC:
                 rpc_data = json.loads(msg.payload.decode("utf-8"))
@@ -588,17 +680,17 @@ class LocalHardwareGateway:
                 params = data_obj.get("params")
                 print(f"\n[CoreIOT Gateway RPC] Cloud Command: {method}({params}) [Device: {target_dev}, ID: {req_id}]")
 
-                if method in ("getFanSpeed", "getFan"):
-                    state = self.rpc_state(method)
+                state = self.rpc_state(method)
+                if state is not None:
                     if req_id is not None and target_dev:
                         client.publish(
                             GATEWAY_RPC_TOPIC,
-                            json.dumps({"device": target_dev, "id": req_id, "data": {"fan_speed": state}}),
+                            json.dumps({"device": target_dev, "id": req_id, "data": state}),
                         )
                     return
 
                 local_cmd = self.rpc_command(method, params)
-                if local_cmd:
+                if "fan_speed" in local_cmd:
                     self.command_queue.put(local_cmd)
 
                 if req_id is not None and target_dev:
@@ -615,14 +707,14 @@ class LocalHardwareGateway:
                 params = rpc_data.get("params")
                 print(f"\n[CoreIOT Device RPC] Cloud Command: {method}({params}) [ReqID: {req_id}]")
 
-                if method in ("getFanSpeed", "getFan"):
-                    state = self.rpc_state(method)
+                state = self.rpc_state(method)
+                if state is not None:
                     resp_topic = f"v1/devices/me/rpc/response/{req_id}"
-                    client.publish(resp_topic, json.dumps({"fan_speed": state}))
+                    client.publish(resp_topic, json.dumps({"value": state, "state": state}))
                     return
 
                 local_cmd = self.rpc_command(method, params)
-                if local_cmd:
+                if "fan_speed" in local_cmd:
                     self.command_queue.put(local_cmd)
 
                 resp_topic = f"v1/devices/me/rpc/response/{req_id}"
@@ -632,9 +724,24 @@ class LocalHardwareGateway:
                 try:
                     attr_data = json.loads(msg.payload.decode("utf-8"))
                     shared = attr_data.get("shared", attr_data)
+                    updated_th = False
+                    with self.telemetry_lock:
+                        if "temp_threshold" in shared:
+                            self.temp_threshold = round(max(5.0, min(80.0, float(shared["temp_threshold"]))), 2)
+                            self.latest_telemetry["temp_threshold"] = self.temp_threshold
+                            updated_th = True
+                        if "humidity_threshold" in shared:
+                            self.humidity_threshold = round(max(10.0, min(100.0, float(shared["humidity_threshold"]))), 2)
+                            self.latest_telemetry["humidity_threshold"] = self.humidity_threshold
+                            updated_th = True
+                    if updated_th:
+                        print(
+                            f"[CoreIOT Threshold Attr] Synced temp_threshold={self.temp_threshold}, "
+                            f"humidity_threshold={self.humidity_threshold}"
+                        )
                     self.handle_ota_attributes(shared)
                 except Exception as e:
-                    print(f"[CoreIOT OTA Error] Failed processing attributes: {e}")
+                    print(f"[CoreIOT Attribute Error] Failed processing attributes: {e}")
 
         except Exception as e:
             print(f"[CoreIOT RPC Error] Error decoding RPC command: {e}")
@@ -826,6 +933,27 @@ class LocalHardwareGateway:
         print(f"\n[Web Monitor Control] Command dispatched from station UI: {cmd}")
         self.command_queue.put(cmd)
 
+    def _dispatch_rpc_response(
+        self, client, msg_topic: str, method: str, params: Any, target_dev: Optional[str], req_id: Any
+    ):
+        state = self.rpc_state(method)
+        if state is not None:
+            if msg_topic == GATEWAY_RPC_TOPIC and req_id is not None and target_dev:
+                client.publish(GATEWAY_RPC_TOPIC, json.dumps({"device": target_dev, "id": req_id, "data": state}))
+            elif req_id is not None:
+                # Return plain numeric value so Value stepper with converter="None" parses it directly
+                client.publish(f"v1/devices/me/rpc/response/{req_id}", json.dumps(state))
+            return
+
+        local_cmd = self.rpc_command(method, params)
+        if "fan_speed" in local_cmd:
+            self.command_queue.put(local_cmd)
+
+        if msg_topic == GATEWAY_RPC_TOPIC and req_id is not None and target_dev:
+            client.publish(GATEWAY_RPC_TOPIC, json.dumps({"device": target_dev, "id": req_id, "data": {"success": True}}))
+        elif req_id is not None:
+            client.publish(f"v1/devices/me/rpc/response/{req_id}", json.dumps({"status": "SUCCESS", "applied": local_cmd}))
+            
     def dispatch_hazard_log(self, payload: Dict[str, Any], force: bool = False) -> None:
         """Record microclimate/condensation hazard event to gateway log."""
         now_ts = time.time()
@@ -899,13 +1027,20 @@ class LocalHardwareGateway:
             now_ts = time.time()
             sensor_alarm, alarm_changed = self.update_sensor_alarm_state(payload)
 
+            with self.telemetry_lock:
+                t_th = self.temp_threshold
+                h_th = self.humidity_threshold
+
+            payload["temp_threshold"] = t_th
+            payload["humidity_threshold"] = h_th
+
             if sensor_alarm:
                 payload["alarm_status"] = "MICROCLIMATE HAZARD"
                 payload["alarm_notification"] = (
                     f"[HAZARD] T={t_val:.1f}C, H={h_val:.1f}%, DewSpread={sp_val:.1f}C, Fan={payload.get('fan_speed', 0)}%"
                 )
                 self.dispatch_hazard_log(payload, force=alarm_changed)
-            elif h_val >= HUMIDITY_CLEAR_THRESHOLD or sp_val <= DEW_SPREAD_CLEAR_C:
+            elif h_val >= min(HUMIDITY_CLEAR_THRESHOLD, h_th - 5.0) or sp_val <= DEW_SPREAD_CLEAR_C:
                 payload["alarm_status"] = "ELEVATED HUMIDITY"
                 payload["alarm_notification"] = (
                     f"[WATCH] Humidity={h_val:.1f}%, DewSpread={sp_val:.1f}C. Fan={payload.get('fan_speed', 0)}%"
@@ -947,7 +1082,6 @@ class LocalHardwareGateway:
 
         except Exception as parse_err:
             print(f"[Gateway Processing Error] {parse_err}")
-
     # --- Main Gateway Loop ---
     def run(self):
         self.running = True
